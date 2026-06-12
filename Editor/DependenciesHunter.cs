@@ -215,6 +215,13 @@ namespace DependenciesHunter
         private bool _analysisSettingsFoldout;
         private bool _searchPatternsSettingsFoldout;
 
+        private List<AssetData> _filteredAssets;
+        private string _cachedPathFilter;
+        private string _cachedTypeFilter;
+        private bool _cachedShowAddressables;
+        private bool _cachedShowUnreferencedOnly;
+        private bool _cachedShowAssetsWithWarningsOnly;
+
         [MenuItem("Tools/Dependencies Hunter")]
         public static void LaunchUnreferencedAssetsWindow()
         {
@@ -225,6 +232,7 @@ namespace DependenciesHunter
         {
             _result = new Result(_analysisSettings.FindUnreferencedOnly);
             _outputSettings = new OutputSettings();
+            _filteredAssets = null;
 
             _service = new ProjectAssetsAnalysisUtilities();
             
@@ -249,9 +257,11 @@ namespace DependenciesHunter
 
             EditorUtility.ClearProgressBar();
 
+            var compiledPatterns = ProjectAssetsAnalysisUtilities.CompileIgnorePatterns(_analysisSettings.IgnoredPatterns);
+
             var filteredOutput = new StringBuilder();
             filteredOutput.AppendLine("Assets ignored by pattern:");
-            
+
             var count = 0;
             foreach (var mapElement in map)
             {
@@ -277,11 +287,10 @@ namespace DependenciesHunter
                     }
                 }
 
-                if (_result.FindUnreferencedOnly && referencesCount != 0) 
+                if (_result.FindUnreferencedOnly && referencesCount != 0)
                     continue;
-                
-                var validForOutput = ProjectAssetsAnalysisUtilities.IsValidForOutput(mapElement.Key, 
-                    _analysisSettings.IgnoredPatterns);
+
+                var validForOutput = ProjectAssetsAnalysisUtilities.IsValidForOutput(mapElement.Key, compiledPatterns);
                 var validAssetType = _service.IsValidAssetType(mapElement.Key, validForOutput);
 
                 if (!validAssetType) 
@@ -297,12 +306,8 @@ namespace DependenciesHunter
                 }
             }
             
-            var types = _result.Assets.Select(x => x.TypeName);
-
-            foreach (var type in types)
-            {
-                _result.RefsByTypes[type] = _result.Assets.Count(x => x.TypeName == type);
-            }
+            foreach (var g in _result.Assets.GroupBy(x => x.TypeName))
+                _result.RefsByTypes[g.Key] = g.Count();
             
 #if HUNT_ADDRESSABLES
             if (_analysisSettings.FindUnreferencedOnly)
@@ -395,32 +400,10 @@ namespace DependenciesHunter
                 return;
             }
             
-            var filteredAssets = _result.Assets;
-            
-            if (!string.IsNullOrEmpty(_outputSettings.PathFilter))
-            {
-                filteredAssets = filteredAssets.Where(x => x.Path.Contains(_outputSettings.PathFilter)).ToList();
-            }
+            if (IsFilterDirty())
+                RebuildFilteredAssets();
 
-            if (!_outputSettings.ShowAddressables)
-            {
-                filteredAssets = filteredAssets.Where(x => !x.IsAddressable).ToList();
-            }
-
-            if (!string.IsNullOrEmpty(_outputSettings.TypeFilter))
-            {
-                filteredAssets = filteredAssets.Where(x => x.TypeName == _outputSettings.TypeFilter).ToList();
-            }
-            
-            if (_outputSettings.ShowAssetsWithWarningsOnly)
-            {
-                filteredAssets = filteredAssets.Where(x => !string.IsNullOrEmpty(x.Warning)).ToList();
-            }
-
-            if (!_result.FindUnreferencedOnly && _outputSettings.ShowUnreferencedOnly)
-            {
-                filteredAssets = filteredAssets.Where(x => x.ReferencesCount == 0).ToList();
-            }
+            var filteredAssets = _filteredAssets;
             
             EditorGUILayout.BeginHorizontal();
             EditorGUILayout.LabelField(_result.OutputDescription);
@@ -655,7 +638,7 @@ namespace DependenciesHunter
                 }
                 else
                 {
-                    asset.Foldout = EditorGUILayout.Foldout(asset.Foldout, i + " (i)");
+                    asset.Foldout = EditorGUILayout.Foldout(asset.Foldout, $"{i} (i)");
                 }
 
                 var typeStr = asset.TypeName.Length > 13 ? asset.TypeName.Substring(0, 13) + ".." : asset.TypeName;
@@ -711,6 +694,43 @@ namespace DependenciesHunter
             
             EditorGUILayout.EndVertical();
             GUILayout.EndScrollView();
+        }
+
+        private bool IsFilterDirty()
+        {
+            return _filteredAssets == null
+                || _cachedPathFilter != _outputSettings.PathFilter
+                || _cachedTypeFilter != _outputSettings.TypeFilter
+                || _cachedShowAddressables != _outputSettings.ShowAddressables
+                || _cachedShowUnreferencedOnly != _outputSettings.ShowUnreferencedOnly
+                || _cachedShowAssetsWithWarningsOnly != _outputSettings.ShowAssetsWithWarningsOnly;
+        }
+
+        private void RebuildFilteredAssets()
+        {
+            var assets = _result.Assets;
+
+            if (!string.IsNullOrEmpty(_outputSettings.PathFilter))
+                assets = assets.Where(x => x.Path.Contains(_outputSettings.PathFilter)).ToList();
+
+            if (!_outputSettings.ShowAddressables)
+                assets = assets.Where(x => !x.IsAddressable).ToList();
+
+            if (!string.IsNullOrEmpty(_outputSettings.TypeFilter))
+                assets = assets.Where(x => x.TypeName == _outputSettings.TypeFilter).ToList();
+
+            if (_outputSettings.ShowAssetsWithWarningsOnly)
+                assets = assets.Where(x => !string.IsNullOrEmpty(x.Warning)).ToList();
+
+            if (!_result.FindUnreferencedOnly && _outputSettings.ShowUnreferencedOnly)
+                assets = assets.Where(x => x.ReferencesCount == 0).ToList();
+
+            _filteredAssets = assets;
+            _cachedPathFilter = _outputSettings.PathFilter;
+            _cachedTypeFilter = _outputSettings.TypeFilter;
+            _cachedShowAddressables = _outputSettings.ShowAddressables;
+            _cachedShowUnreferencedOnly = _outputSettings.ShowUnreferencedOnly;
+            _cachedShowAssetsWithWarningsOnly = _outputSettings.ShowAssetsWithWarningsOnly;
         }
 
         private void OnAnalysisSettingsGUI()
@@ -835,6 +855,7 @@ namespace DependenciesHunter
         
         private void SortByType()
         {
+            _filteredAssets = null;
             if (_outputSettings.SortType == 0)
             {
                 _outputSettings.SortType = 1;
@@ -848,9 +869,10 @@ namespace DependenciesHunter
                     string.Compare(a.TypeName, b.TypeName, StringComparison.Ordinal));
             }
         }
-        
+
         private void SortByPath()
         {
+            _filteredAssets = null;
             if (_outputSettings.SortType == 2)
             {
                 _outputSettings.SortType = 3;
@@ -867,6 +889,7 @@ namespace DependenciesHunter
 
         private void SortBySize()
         {
+            _filteredAssets = null;
             if (_outputSettings.SortType == 4)
             {
                 _outputSettings.SortType = 5;
@@ -950,12 +973,10 @@ namespace DependenciesHunter
 
             Show();
 
-            var startTime = Time.realtimeSinceStartup;
-
             _selectedObjects = Selection.objects;
-            
+
             var stopWatch = new Stopwatch();
-            stopWatch.Start();           
+            stopWatch.Start();
 
             _lastResults = _service.GetReferences(_selectedObjects,
                 _searchForAssetReferences,
@@ -965,7 +986,7 @@ namespace DependenciesHunter
             EditorUtility.UnloadUnusedAssetsImmediate();
             EditorUtility.ClearProgressBar();
 
-            _workTime = Time.realtimeSinceStartup - startTime;
+            _workTime = (float)stopWatch.Elapsed.TotalSeconds;
             _selectedObjectsFoldouts = new bool[_selectedObjects.Length];
             
             if (_selectedObjectsFoldouts.Length >= 7)
@@ -1142,6 +1163,13 @@ namespace DependenciesHunter
     public class ProjectAssetsAnalysisUtilities
     {
         private List<string> _iconPaths;
+        private HashSet<string> _buildScenePaths;
+
+        private HashSet<string> GetBuildScenePaths()
+        {
+            return _buildScenePaths ??= new HashSet<string>(
+                EditorBuildSettings.scenes.Select(s => s.path));
+        }
 
         public bool IsValidAssetType(string path, bool validForOutput)
         {
@@ -1153,29 +1181,36 @@ namespace DependenciesHunter
                     Debug.LogWarning($"Invalid asset type found at {path}");
                 return false;
             }
-            
+
             if (type == typeof(MonoScript) || type == typeof(DefaultAsset))
             {
                 return false;
             }
 
-            if (type == typeof(SceneAsset))
+            if (type == typeof(SceneAsset) && GetBuildScenePaths().Contains(path))
             {
-                var scenes = EditorBuildSettings.scenes;
-
-                if (scenes.Any(scene => scene.path == path))
-                {
-                    return false;
-                }
+                return false;
             }
 
             return type != typeof(Texture2D) || !UsedAsProjectIcon(path);
         }
         
-        public static bool IsValidForOutput(string path, List<string> ignoreInOutputPatterns)
+        public static Regex[] CompileIgnorePatterns(List<string> patterns)
         {
-            return ignoreInOutputPatterns.All(pattern 
-                => string.IsNullOrEmpty(pattern) || !Regex.Match(path, pattern).Success);
+            return patterns
+                .Where(p => !string.IsNullOrEmpty(p))
+                .Select(p => new Regex(p, RegexOptions.Compiled | RegexOptions.CultureInvariant))
+                .ToArray();
+        }
+
+        public static bool IsValidForOutput(string path, Regex[] compiledPatterns)
+        {
+            foreach (var pattern in compiledPatterns)
+            {
+                if (pattern.IsMatch(path))
+                    return false;
+            }
+            return true;
         }
 
         private bool UsedAsProjectIcon(string texturePath)
@@ -1280,16 +1315,18 @@ namespace DependenciesHunter
             {
                 EditorUtility.DisplayProgressBar("Dependencies Hunter", "Creating a map of dependencies",
                     (float)i / assetPaths.Count);
-                
+
+                var currentPath = assetPaths[i];
                 var assetDependencies =
-                    scanAssetReferences ? GetAllDependencies(assetPaths[i], binarySerialization, false)
-                        : AssetDatabase.GetDependencies(assetPaths[i], false);
+                    scanAssetReferences ? GetAllDependencies(currentPath, binarySerialization, false)
+                        : AssetDatabase.GetDependencies(currentPath, false);
 
                 foreach (var assetDependency in assetDependencies)
                 {
-                    if (reverseDependencies.ContainsKey(assetDependency) && assetDependency != assetPaths[i])
+                    if (assetDependency != currentPath &&
+                        reverseDependencies.TryGetValue(assetDependency, out var depList))
                     {
-                        reverseDependencies[assetDependency].Add(assetPaths[i]);
+                        depList.Add(currentPath);
                     }
                 }
             }
@@ -1314,27 +1351,29 @@ namespace DependenciesHunter
 
                 HashSet<string> result = null;
 
-                var serializedObj = new SerializedObject(obj);
-                var iterator = serializedObj.GetIterator();
-
-                while (iterator.NextVisible(true))
+                using (var serializedObj = new SerializedObject(obj))
                 {
-                    if (iterator.propertyType != SerializedPropertyType.Generic ||
-                        !iterator.type.Contains("AssetReference"))
-                        continue;
+                    var iterator = serializedObj.GetIterator();
 
-                    var guidProp = iterator.FindPropertyRelative("m_AssetGUID");
-                    if (guidProp == null || string.IsNullOrEmpty(guidProp.stringValue))
-                        continue;
-
-                    var refPath = AssetDatabase.GUIDToAssetPath(guidProp.stringValue);
-                    if (!string.IsNullOrEmpty(refPath))
+                    while (iterator.NextVisible(true))
                     {
-                        result ??= regularDependencies.ToHashSet();
-                        result.Add(refPath);
+                        if (iterator.propertyType != SerializedPropertyType.Generic ||
+                            !iterator.type.Contains("AssetReference"))
+                            continue;
+
+                        var guidProp = iterator.FindPropertyRelative("m_AssetGUID");
+                        if (guidProp == null || string.IsNullOrEmpty(guidProp.stringValue))
+                            continue;
+
+                        var refPath = AssetDatabase.GUIDToAssetPath(guidProp.stringValue);
+                        if (!string.IsNullOrEmpty(refPath))
+                        {
+                            result ??= regularDependencies.ToHashSet();
+                            result.Add(refPath);
+                        }
                     }
                 }
-                
+
                 return result != null ? result.ToArray() : regularDependencies;
             }
             else
