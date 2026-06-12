@@ -1,6 +1,7 @@
 // #define HUNT_ADDRESSABLES // uncomment to allow Addressables assets detection
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -8,6 +9,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using UnityEditor;
 #if UNITY_2021_2_OR_NEWER
 using UnityEditor.Build;
@@ -215,6 +217,13 @@ namespace DependenciesHunter
         private bool _analysisSettingsFoldout;
         private bool _searchPatternsSettingsFoldout;
 
+        // Incremental-refresh cache
+        private Dictionary<string, string[]> _forwardDepsCache;
+        private Dictionary<string, List<string>> _reverseDepsCache;
+        private Dictionary<string, HashSet<string>> _textGuidsCache;
+        private DateTime _lastScanTime;
+        private (bool scanAssetRefs, bool binary) _lastScanSettings;
+
         private List<AssetData> _filteredAssets;
         private string _cachedPathFilter;
         private string _cachedTypeFilter;
@@ -235,28 +244,100 @@ namespace DependenciesHunter
             _filteredAssets = null;
 
             _service = new ProjectAssetsAnalysisUtilities();
-            
+
             Clear();
 
             if (!_result.FindUnreferencedOnly)
-            {
                 _outputSettings.ShowUnreferencedOnly = false;
-            }
-            
+
             _outputSettings.PageToShow = 0;
 
             var stopWatch = new Stopwatch();
             stopWatch.Start();
-            
+
             Show();
 
+            var binarySerialization = EditorSettings.serializationMode != SerializationMode.ForceText;
+
             DependenciesMapUtilities.FillReverseDependenciesMap(
-                _analysisSettings.ScanForAssetReferences, 
-                EditorSettings.serializationMode != SerializationMode.ForceText, 
-                out var map);
+                _analysisSettings.ScanForAssetReferences,
+                binarySerialization,
+                out _reverseDepsCache,
+                out _forwardDepsCache,
+                out _textGuidsCache);
+
+            _lastScanTime = DateTime.UtcNow;
+            _lastScanSettings = (_analysisSettings.ScanForAssetReferences, binarySerialization);
 
             EditorUtility.ClearProgressBar();
 
+            BuildResultFromMap(_reverseDepsCache);
+
+            SortByPath();
+
+            EditorUtility.ClearProgressBar();
+
+            stopWatch.Stop();
+            Debug.Log($"Scanning took: {stopWatch.Elapsed.TotalSeconds} sec");
+        }
+
+        private void RefreshUnreferencedAssetsList()
+        {
+            if (_reverseDepsCache == null || _forwardDepsCache == null)
+            {
+                PopulateUnreferencedAssetsList();
+                return;
+            }
+
+            var binarySerialization = EditorSettings.serializationMode != SerializationMode.ForceText;
+
+            // Settings that affect how the map is built require a full re-scan
+            if (_lastScanSettings != (_analysisSettings.ScanForAssetReferences, binarySerialization))
+            {
+                PopulateUnreferencedAssetsList();
+                return;
+            }
+
+            _result = new Result(_analysisSettings.FindUnreferencedOnly);
+            _outputSettings = new OutputSettings();
+            _filteredAssets = null;
+
+            _service = new ProjectAssetsAnalysisUtilities();
+
+            if (!_result.FindUnreferencedOnly)
+                _outputSettings.ShowUnreferencedOnly = false;
+
+            _outputSettings.PageToShow = 0;
+
+            var stopWatch = new Stopwatch();
+            stopWatch.Start();
+
+            Show();
+
+            DependenciesMapUtilities.RefreshReverseDependenciesMap(
+                _analysisSettings.ScanForAssetReferences,
+                binarySerialization,
+                _forwardDepsCache,
+                _reverseDepsCache,
+                ref _textGuidsCache,
+                _lastScanTime);
+
+            _lastScanTime = DateTime.UtcNow;
+
+            EditorUtility.ClearProgressBar();
+
+            BuildResultFromMap(_reverseDepsCache);
+
+            SortByPath();
+
+            EditorUtility.ClearProgressBar();
+
+            stopWatch.Stop();
+            Debug.Log($"Refresh took: {stopWatch.Elapsed.TotalSeconds} sec");
+        }
+
+        private void BuildResultFromMap(Dictionary<string, List<string>> map)
+        {
             var compiledPatterns = ProjectAssetsAnalysisUtilities.CompileIgnorePatterns(_analysisSettings.IgnoredPatterns);
 
             var filteredOutput = new StringBuilder();
@@ -266,7 +347,7 @@ namespace DependenciesHunter
             foreach (var mapElement in map)
             {
                 EditorUtility.DisplayProgressBar("Unreferenced Assets", "Searching for unreferenced assets",
-                    (float) count / map.Count);
+                    (float)count / map.Count);
                 count++;
 
                 var warning = string.Empty;
@@ -293,27 +374,22 @@ namespace DependenciesHunter
                 var validForOutput = ProjectAssetsAnalysisUtilities.IsValidForOutput(mapElement.Key, compiledPatterns);
                 var validAssetType = _service.IsValidAssetType(mapElement.Key, validForOutput);
 
-                if (!validAssetType) 
+                if (!validAssetType)
                     continue;
-                    
+
                 if (validForOutput)
-                {
                     _result.Assets.Add(AssetData.Create(mapElement.Key, referencesCount, warning));
-                }
                 else
-                {
                     filteredOutput.AppendLine(mapElement.Key);
-                }
             }
-            
+
             foreach (var g in _result.Assets.GroupBy(x => x.TypeName))
                 _result.RefsByTypes[g.Key] = g.Count();
-            
+
 #if HUNT_ADDRESSABLES
-            if (_analysisSettings.FindUnreferencedOnly)
+            if (_result.FindUnreferencedOnly)
             {
                 var addressablesCount = _result.Assets.Count(x => x.IsAddressable);
-
                 var nonAddressablesCount = _result.Assets.Count - addressablesCount;
                 _result.OutputDescription = $"Result. Unreferenced Assets: Total = {_result.Assets.Count} " +
                                             $"Addressables = {addressablesCount} Common = {nonAddressablesCount}";
@@ -321,12 +397,8 @@ namespace DependenciesHunter
             else
             {
                 var unreferencedTotalCount = _result.Assets.Count(x => x.ReferencesCount == 0);
-                
-                var unreferencedAddressablesCount = _result.Assets.Count(x => 
-                    x.IsAddressable && x.ReferencesCount == 0);
-
+                var unreferencedAddressablesCount = _result.Assets.Count(x => x.IsAddressable && x.ReferencesCount == 0);
                 var unreferencedCommonCount = unreferencedTotalCount - unreferencedAddressablesCount;
-                
                 _result.OutputDescription = $"Result. Assets: Total = {_result.Assets.Count} " +
                                             $"Unreferenced = {unreferencedTotalCount} " +
                                             $"Unreferenced Addressables = {unreferencedAddressablesCount} " +
@@ -344,13 +416,6 @@ namespace DependenciesHunter
             }
 #endif
 
-            SortByPath();
-
-            EditorUtility.ClearProgressBar();
-            
-            stopWatch.Stop();
-            Debug.Log($"Scanning took: {stopWatch.Elapsed.TotalSeconds} sec");
-            
             Debug.Log(filteredOutput.ToString());
             Debug.Log(_result.OutputDescription);
             filteredOutput.Clear();
@@ -376,9 +441,19 @@ namespace DependenciesHunter
             {
                 PopulateUnreferencedAssetsList();
             }
-            
+
+            var hasCache = _reverseDepsCache != null;
+            GUI.color = hasCache ? Color.cyan : Color.gray;
+            GUI.enabled = hasCache;
+
+            if (GUILayout.Button("Refresh", GUILayout.Width(120f)))
+            {
+                RefreshUnreferencedAssetsList();
+            }
+
+            GUI.enabled = true;
             GUI.color = prevColor;
-            
+
             GUILayout.FlexibleSpace();
             
             EditorGUILayout.EndHorizontal();
@@ -1303,13 +1378,37 @@ namespace DependenciesHunter
 
     public static class DependenciesMapUtilities
     {
-        public static void FillReverseDependenciesMap(bool scanAssetReferences, bool binarySerialization, out Dictionary<string, List<string>> reverseDependencies)
+        // Slim overload used by SelectedAssetsAnalysisUtilities, which only needs the reverse map.
+        public static void FillReverseDependenciesMap(bool scanAssetReferences, bool binarySerialization,
+            out Dictionary<string, List<string>> reverseDependencies)
+        {
+            FillReverseDependenciesMap(scanAssetReferences, binarySerialization,
+                out reverseDependencies, out _, out _);
+        }
+
+        // Full overload — also returns the forward map and text-GUID cache needed for incremental refresh.
+        public static void FillReverseDependenciesMap(
+            bool scanAssetReferences,
+            bool binarySerialization,
+            out Dictionary<string, List<string>> reverseDependencies,
+            out Dictionary<string, string[]> forwardDependencies,
+            out Dictionary<string, HashSet<string>> textGuidsCache)
         {
             var assetPaths = AssetDatabase.GetAllAssetPaths().ToList();
 
             reverseDependencies = assetPaths.ToDictionary(assetPath => assetPath, _ => new List<string>());
+            forwardDependencies = new Dictionary<string, string[]>(assetPaths.Count);
+            textGuidsCache = null;
 
             Debug.Log($"Total Assets Count: {assetPaths.Count}");
+
+            // Text-mode AssetReference scanning: file I/O can be parallelized;
+            // binary mode uses SerializedObject which is main-thread-only.
+            if (scanAssetReferences && !binarySerialization)
+            {
+                FillReverseDependenciesMapParallel(assetPaths, reverseDependencies, forwardDependencies, out textGuidsCache);
+                return;
+            }
 
             for (var i = 0; i < assetPaths.Count; i++)
             {
@@ -1321,6 +1420,8 @@ namespace DependenciesHunter
                     scanAssetReferences ? GetAllDependencies(currentPath, binarySerialization, false)
                         : AssetDatabase.GetDependencies(currentPath, false);
 
+                forwardDependencies[currentPath] = assetDependencies;
+
                 foreach (var assetDependency in assetDependencies)
                 {
                     if (assetDependency != currentPath &&
@@ -1331,7 +1432,284 @@ namespace DependenciesHunter
                 }
             }
         }
-        
+
+        /// <summary>
+        /// Three-phase map build used when text serialization is active and AssetReference scanning is on.
+        /// Phase 1 (main thread): AssetDatabase.GetDependencies + identify scannable paths.
+        /// Phase 2 (parallel):    File.ReadAllText + Regex.Matches — no Unity API, fully thread-safe.
+        /// Phase 3 (main thread): GUIDToAssetPath resolution + reverse-map construction.
+        /// </summary>
+        private static void FillReverseDependenciesMapParallel(
+            List<string> assetPaths,
+            Dictionary<string, List<string>> reverseDependencies,
+            Dictionary<string, string[]> forwardDependencies,
+            out Dictionary<string, HashSet<string>> textGuidsCache)
+        {
+            // Phase 1 — main thread: gather regular deps and collect eligible paths for text scanning
+            var regularDeps = new Dictionary<string, string[]>(assetPaths.Count);
+            var eligiblePaths = new List<string>();
+
+            for (var i = 0; i < assetPaths.Count; i++)
+            {
+                EditorUtility.DisplayProgressBar("Dependencies Hunter", "Gathering dependencies",
+                    (float)i / assetPaths.Count * 0.5f);
+
+                var path = assetPaths[i];
+                regularDeps[path] = AssetDatabase.GetDependencies(path, false);
+
+                if (CanContainAssetReferencesByExtension(path) && File.Exists(path))
+                    eligiblePaths.Add(path);
+            }
+
+            // Phase 2 — parallel: read files and extract raw GUIDs (no Unity API calls here)
+            EditorUtility.DisplayProgressBar("Dependencies Hunter", "Scanning AssetReferences (parallel)", 0.5f);
+
+            var rawGuidsByPath = new ConcurrentDictionary<string, HashSet<string>>();
+            var warnings = new ConcurrentBag<string>();
+
+            Parallel.ForEach(eligiblePaths, path =>
+            {
+                try
+                {
+                    var content = File.ReadAllText(path);
+                    if (!content.Contains("m_AssetGUID"))
+                        return;
+
+                    var guids = new HashSet<string>();
+                    foreach (Match match in GuidRegex.Matches(content))
+                    {
+                        if (match.Groups.Count <= 1)
+                            continue;
+                        var guid = match.Groups[1].Value;
+                        if (!string.IsNullOrEmpty(guid))
+                            guids.Add(guid);
+                    }
+
+                    if (guids.Count > 0)
+                        rawGuidsByPath[path] = guids;
+                }
+                catch (Exception e)
+                {
+                    warnings.Add($"Failed to scan {path} for AssetReferences: {e.Message}");
+                }
+            });
+
+            foreach (var warning in warnings)
+                Debug.LogWarning(warning);
+
+            // Phase 3 — main thread: resolve GUIDs, populate both maps
+            for (var i = 0; i < assetPaths.Count; i++)
+            {
+                EditorUtility.DisplayProgressBar("Dependencies Hunter", "Building reverse dependencies map",
+                    0.5f + (float)i / assetPaths.Count * 0.5f);
+
+                var path = assetPaths[i];
+                var deps = regularDeps[path];
+
+                // Merge extra deps from resolved GUIDs only when needed
+                HashSet<string> extraDeps = null;
+                if (rawGuidsByPath.TryGetValue(path, out var guids))
+                {
+                    extraDeps = new HashSet<string>(deps);
+                    foreach (var guid in guids)
+                    {
+                        var resolvedPath = AssetDatabase.GUIDToAssetPath(guid);
+                        if (!string.IsNullOrEmpty(resolvedPath))
+                            extraDeps.Add(resolvedPath);
+                    }
+                }
+
+                var finalDeps = extraDeps ?? (IEnumerable<string>)deps;
+                forwardDependencies[path] = extraDeps != null ? extraDeps.ToArray() : deps;
+
+                foreach (var dep in finalDeps)
+                {
+                    if (dep != path && reverseDependencies.TryGetValue(dep, out var depList))
+                        depList.Add(path);
+                }
+            }
+
+            textGuidsCache = new Dictionary<string, HashSet<string>>(rawGuidsByPath);
+        }
+
+        /// <summary>
+        /// Incrementally updates the cached forward/reverse dependency maps.
+        /// Only assets that were added, removed, or modified since <paramref name="lastScanTime"/> are re-scanned.
+        /// Unchanged assets are skipped entirely — this is the core speed win for Refresh.
+        /// </summary>
+        public static void RefreshReverseDependenciesMap(
+            bool scanAssetReferences,
+            bool binarySerialization,
+            Dictionary<string, string[]> forwardDeps,
+            Dictionary<string, List<string>> reverseDeps,
+            ref Dictionary<string, HashSet<string>> textGuidsCache,
+            DateTime lastScanTime)
+        {
+            var currentPaths = new HashSet<string>(AssetDatabase.GetAllAssetPaths());
+            var cachedPaths = new HashSet<string>(forwardDeps.Keys);
+
+            var removed = cachedPaths.Where(p => !currentPaths.Contains(p)).ToList();
+            var added   = currentPaths.Where(p => !cachedPaths.Contains(p)).ToList();
+            var modified = currentPaths
+                .Where(p => cachedPaths.Contains(p) && File.Exists(p) &&
+                            File.GetLastWriteTimeUtc(p) > lastScanTime)
+                .ToList();
+
+            Debug.Log($"Refresh diff — removed: {removed.Count}, added: {added.Count}, modified: {modified.Count}.");
+
+            // ── Remove deleted assets ────────────────────────────────────────────
+            foreach (var path in removed)
+            {
+                if (forwardDeps.TryGetValue(path, out var oldDeps))
+                {
+                    foreach (var dep in oldDeps)
+                    {
+                        if (reverseDeps.TryGetValue(dep, out var refList))
+                            refList.Remove(path);
+                    }
+                }
+                forwardDeps.Remove(path);
+                reverseDeps.Remove(path);
+                textGuidsCache?.Remove(path);
+            }
+
+            // ── Strip old reverse-map contributions of modified assets ───────────
+            foreach (var path in modified)
+            {
+                if (forwardDeps.TryGetValue(path, out var oldDeps))
+                {
+                    foreach (var dep in oldDeps)
+                    {
+                        if (reverseDeps.TryGetValue(dep, out var refList))
+                            refList.Remove(path);
+                    }
+                }
+                forwardDeps[path] = Array.Empty<string>();
+                textGuidsCache?.Remove(path);
+            }
+
+            // ── Seed reverse-map entries for brand-new assets ────────────────────
+            foreach (var path in added)
+            {
+                if (!reverseDeps.ContainsKey(path))
+                    reverseDeps[path] = new List<string>();
+                forwardDeps[path] = Array.Empty<string>();
+            }
+
+            var toRescan = added.Concat(modified).ToList();
+            if (toRescan.Count == 0)
+                return;
+
+            if (scanAssetReferences && !binarySerialization)
+            {
+                // Phase 1 — main thread: regular deps + identify eligible paths for text scan
+                var newRegularDeps = new Dictionary<string, string[]>(toRescan.Count);
+                var eligiblePaths = new List<string>();
+
+                for (var i = 0; i < toRescan.Count; i++)
+                {
+                    EditorUtility.DisplayProgressBar("Dependencies Hunter", "Refreshing changed assets",
+                        (float)i / toRescan.Count * 0.5f);
+                    var path = toRescan[i];
+                    newRegularDeps[path] = AssetDatabase.GetDependencies(path, false);
+                    if (CanContainAssetReferencesByExtension(path) && File.Exists(path))
+                        eligiblePaths.Add(path);
+                }
+
+                // Phase 2 — parallel: read only the changed eligible files
+                EditorUtility.DisplayProgressBar("Dependencies Hunter", "Scanning changed AssetReferences (parallel)", 0.5f);
+
+                var newRawGuids = new ConcurrentDictionary<string, HashSet<string>>();
+                var warnings = new ConcurrentBag<string>();
+
+                Parallel.ForEach(eligiblePaths, path =>
+                {
+                    try
+                    {
+                        var content = File.ReadAllText(path);
+                        if (!content.Contains("m_AssetGUID"))
+                            return;
+
+                        var guids = new HashSet<string>();
+                        foreach (Match match in GuidRegex.Matches(content))
+                        {
+                            if (match.Groups.Count > 1)
+                            {
+                                var guid = match.Groups[1].Value;
+                                if (!string.IsNullOrEmpty(guid))
+                                    guids.Add(guid);
+                            }
+                        }
+                        if (guids.Count > 0)
+                            newRawGuids[path] = guids;
+                    }
+                    catch (Exception e)
+                    {
+                        warnings.Add($"Failed to scan {path} for AssetReferences: {e.Message}");
+                    }
+                });
+
+                foreach (var w in warnings)
+                    Debug.LogWarning(w);
+
+                // Phase 3 — main thread: resolve GUIDs, patch both maps
+                textGuidsCache ??= new Dictionary<string, HashSet<string>>();
+
+                for (var i = 0; i < toRescan.Count; i++)
+                {
+                    EditorUtility.DisplayProgressBar("Dependencies Hunter", "Updating dependency map",
+                        0.5f + (float)i / toRescan.Count * 0.5f);
+
+                    var path = toRescan[i];
+                    var deps = newRegularDeps[path];
+
+                    HashSet<string> extraDeps = null;
+                    if (newRawGuids.TryGetValue(path, out var guids))
+                    {
+                        textGuidsCache[path] = guids;
+                        extraDeps = new HashSet<string>(deps);
+                        foreach (var guid in guids)
+                        {
+                            var resolvedPath = AssetDatabase.GUIDToAssetPath(guid);
+                            if (!string.IsNullOrEmpty(resolvedPath))
+                                extraDeps.Add(resolvedPath);
+                        }
+                    }
+
+                    var finalDeps = extraDeps != null ? extraDeps.ToArray() : deps;
+                    forwardDeps[path] = finalDeps;
+
+                    foreach (var dep in finalDeps)
+                    {
+                        if (dep != path && reverseDeps.TryGetValue(dep, out var depList))
+                            depList.Add(path);
+                    }
+                }
+            }
+            else
+            {
+                // Standard path (no AssetReference text scan, or binary serialization)
+                for (var i = 0; i < toRescan.Count; i++)
+                {
+                    EditorUtility.DisplayProgressBar("Dependencies Hunter", "Refreshing changed assets",
+                        (float)i / toRescan.Count);
+
+                    var path = toRescan[i];
+                    var deps = scanAssetReferences
+                        ? GetAllDependencies(path, binarySerialization, false)
+                        : AssetDatabase.GetDependencies(path, false);
+
+                    forwardDeps[path] = deps;
+
+                    foreach (var dep in deps)
+                    {
+                        if (dep != path && reverseDeps.TryGetValue(dep, out var depList))
+                            depList.Add(path);
+                    }
+                }
+            }
+        }
+
         private static readonly Regex GuidRegex = new Regex(@"m_AssetGUID:\s*([0-9a-fA-F]{32})",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
