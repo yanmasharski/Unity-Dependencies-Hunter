@@ -269,6 +269,9 @@ namespace DependenciesHunter
             _lastScanTime = DateTime.UtcNow;
             _lastScanSettings = (_analysisSettings.ScanForAssetReferences, binarySerialization);
 
+            DependenciesMapUtilities.SaveCache(_forwardDepsCache, _textGuidsCache, _lastScanTime,
+                _lastScanSettings.scanAssetRefs, _lastScanSettings.binary);
+
             EditorUtility.ClearProgressBar();
 
             BuildResultFromMap(_reverseDepsCache);
@@ -323,6 +326,9 @@ namespace DependenciesHunter
                 _lastScanTime);
 
             _lastScanTime = DateTime.UtcNow;
+
+            DependenciesMapUtilities.SaveCache(_forwardDepsCache, _textGuidsCache, _lastScanTime,
+                _lastScanSettings.scanAssetRefs, _lastScanSettings.binary);
 
             EditorUtility.ClearProgressBar();
 
@@ -977,6 +983,16 @@ namespace DependenciesHunter
             }
         }
 
+        private void OnEnable()
+        {
+            if (_forwardDepsCache == null && DependenciesMapUtilities.TryLoadCache(
+                    out _forwardDepsCache, out _reverseDepsCache, out _textGuidsCache,
+                    out _lastScanTime, out _lastScanSettings))
+            {
+                Debug.Log("[DependenciesHunter] Cache restored from file. Refresh is available.");
+            }
+        }
+
         private void OnDestroy()
         {
             Clear();
@@ -1055,7 +1071,8 @@ namespace DependenciesHunter
 
             _lastResults = _service.GetReferences(_selectedObjects,
                 _searchForAssetReferences,
-                EditorSettings.serializationMode != SerializationMode.ForceText);
+                EditorSettings.serializationMode != SerializationMode.ForceText,
+                _cachedLaunchRequested);
 
             EditorUtility.DisplayProgressBar("DependenciesHunter", "Preparing Assets", 1f);
             EditorUtility.UnloadUnusedAssetsImmediate();
@@ -1148,7 +1165,8 @@ namespace DependenciesHunter
             {
                 GUIUtilities.HorizontalLine();
                 
-                var dependencies = results[_selectedObjects[i]];
+                if (!results.TryGetValue(_selectedObjects[i], out var dependencies))
+                    continue;
 
                 if (dependencies.Count > 0)
                 {
@@ -1333,7 +1351,7 @@ namespace DependenciesHunter
     {
         private Dictionary<string, List<string>> _cachedAssetsMap;
 
-        public Dictionary<Object, List<string>> GetReferences(Object[] selectedObjects, bool scanAssetReferences, bool binarySerialization)
+        public Dictionary<Object, List<string>> GetReferences(Object[] selectedObjects, bool scanAssetReferences, bool binarySerialization, bool cachedOnly = false)
         {
             if (selectedObjects == null)
             {
@@ -1343,7 +1361,15 @@ namespace DependenciesHunter
 
             if (_cachedAssetsMap == null)
             {
-                DependenciesMapUtilities.FillReverseDependenciesMap(scanAssetReferences, binarySerialization, out _cachedAssetsMap);
+                if (!DependenciesMapUtilities.TryLoadCache(out _, out _cachedAssetsMap, out _, out _, out _))
+                {
+                    if (cachedOnly)
+                    {
+                        Debug.LogError("[DependenciesHunter] Cache file not found. Run full analysis first to build the cache.");
+                        return new Dictionary<Object, List<string>>();
+                    }
+                    DependenciesMapUtilities.FillReverseDependenciesMap(scanAssetReferences, binarySerialization, out _cachedAssetsMap);
+                }
             }
 
             EditorUtility.ClearProgressBar();
@@ -1407,6 +1433,7 @@ namespace DependenciesHunter
             if (scanAssetReferences && !binarySerialization)
             {
                 FillReverseDependenciesMapParallel(assetPaths, reverseDependencies, forwardDependencies, out textGuidsCache);
+                SaveCache(forwardDependencies, textGuidsCache, DateTime.UtcNow, scanAssetReferences, binarySerialization);
                 return;
             }
 
@@ -1431,6 +1458,8 @@ namespace DependenciesHunter
                     }
                 }
             }
+
+            SaveCache(forwardDependencies, null, DateTime.UtcNow, scanAssetReferences, binarySerialization);
         }
 
         /// <summary>
@@ -1712,6 +1741,127 @@ namespace DependenciesHunter
 
         private static readonly Regex GuidRegex = new Regex(@"m_AssetGUID:\s*([0-9a-fA-F]{32})",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private const string CacheFilePath = "Library/DependenciesHunterCache.json";
+        private const int CacheVersion = 1;
+
+        [Serializable]
+        private class CacheEntry
+        {
+            public string k;
+            public string[] v;
+        }
+
+        [Serializable]
+        private class CacheData
+        {
+            public int version;
+            public string lastScanTime;
+            public bool scanAssetRefs;
+            public bool binarySerialization;
+            public CacheEntry[] forwardDeps;
+            public CacheEntry[] textGuids;
+        }
+
+        public static void SaveCache(
+            Dictionary<string, string[]> forwardDeps,
+            Dictionary<string, HashSet<string>> textGuidsCache,
+            DateTime lastScanTime,
+            bool scanAssetRefs,
+            bool binarySerialization)
+        {
+            try
+            {
+                var data = new CacheData
+                {
+                    version = CacheVersion,
+                    lastScanTime = lastScanTime.ToString("O"),
+                    scanAssetRefs = scanAssetRefs,
+                    binarySerialization = binarySerialization,
+                    forwardDeps = forwardDeps
+                        .Select(kvp => new CacheEntry { k = kvp.Key, v = kvp.Value })
+                        .ToArray(),
+                    textGuids = textGuidsCache == null
+                        ? Array.Empty<CacheEntry>()
+                        : textGuidsCache
+                            .Select(kvp => new CacheEntry { k = kvp.Key, v = kvp.Value.ToArray() })
+                            .ToArray()
+                };
+
+                File.WriteAllText(CacheFilePath, JsonUtility.ToJson(data));
+                Debug.Log($"[DependenciesHunter] Cache saved ({forwardDeps.Count} entries) → {CacheFilePath}");
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"[DependenciesHunter] Failed to save cache to {CacheFilePath}: {e.Message}");
+            }
+        }
+
+        public static bool TryLoadCache(
+            out Dictionary<string, string[]> forwardDeps,
+            out Dictionary<string, List<string>> reverseDeps,
+            out Dictionary<string, HashSet<string>> textGuidsCache,
+            out DateTime lastScanTime,
+            out (bool scanAssetRefs, bool binary) settings)
+        {
+            forwardDeps = null;
+            reverseDeps = null;
+            textGuidsCache = null;
+            lastScanTime = default;
+            settings = default;
+
+            try
+            {
+                if (!File.Exists(CacheFilePath))
+                    return false;
+
+                var data = JsonUtility.FromJson<CacheData>(File.ReadAllText(CacheFilePath));
+                if (data == null || data.version != CacheVersion || data.forwardDeps == null)
+                    return false;
+
+                lastScanTime = DateTime.Parse(data.lastScanTime, null,
+                    System.Globalization.DateTimeStyles.RoundtripKind);
+                settings = (data.scanAssetRefs, data.binarySerialization);
+
+                forwardDeps = new Dictionary<string, string[]>(data.forwardDeps.Length);
+                foreach (var entry in data.forwardDeps)
+                    forwardDeps[entry.k] = entry.v ?? Array.Empty<string>();
+
+                // Rebuild reverse map from forward map
+                reverseDeps = new Dictionary<string, List<string>>(forwardDeps.Count);
+                foreach (var key in forwardDeps.Keys)
+                    reverseDeps[key] = new List<string>();
+
+                foreach (var kvp in forwardDeps)
+                {
+                    foreach (var dep in kvp.Value)
+                    {
+                        if (dep != kvp.Key && reverseDeps.TryGetValue(dep, out var refList))
+                            refList.Add(kvp.Key);
+                    }
+                }
+
+                if (data.textGuids != null && data.textGuids.Length > 0)
+                {
+                    textGuidsCache = new Dictionary<string, HashSet<string>>(data.textGuids.Length);
+                    foreach (var entry in data.textGuids)
+                        textGuidsCache[entry.k] = new HashSet<string>(entry.v ?? Array.Empty<string>());
+                }
+
+                Debug.Log($"[DependenciesHunter] Cache loaded ({forwardDeps.Count} entries) from {CacheFilePath}");
+                return true;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[DependenciesHunter] Failed to load cache: {e.Message}");
+                forwardDeps = null;
+                reverseDeps = null;
+                textGuidsCache = null;
+                lastScanTime = default;
+                settings = default;
+                return false;
+            }
+        }
 
         private static string[] GetAllDependencies(string assetPath, bool binarySerialization, bool recursive = true)
         {
