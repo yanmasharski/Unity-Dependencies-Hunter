@@ -186,7 +186,7 @@ namespace DependenciesHunter
             public const int PageSize = 50;
 
             public int? PageToShow { get; set; }
-            
+
             public string PathFilter { get; set; }
             public string TypeFilter { get; set; }
             // ReSharper disable once IdentifierTypo
@@ -194,13 +194,14 @@ namespace DependenciesHunter
             public bool ShowAddressables { get; set; }
             public bool ShowUnreferencedOnly { get; set; }
             public bool ShowAssetsWithWarningsOnly { get; set; }
-        
+            public bool HideResourcesWithZeroRefs { get; set; }
+
             /// <summary>
             /// Sorting types.
             /// By type: 0: A-Z, 1: Z-A
             /// By path: 2: A-Z, 3: Z-A
             /// By size: 4: A-Z, 5: Z-A
-            ///  
+            ///
             /// </summary>
             public int SortType { get; set; }
         }
@@ -230,6 +231,7 @@ namespace DependenciesHunter
         private bool _cachedShowAddressables;
         private bool _cachedShowUnreferencedOnly;
         private bool _cachedShowAssetsWithWarningsOnly;
+        private bool _cachedHideResourcesWithZeroRefs;
 
         [MenuItem("Tools/Dependencies Hunter")]
         public static void LaunchUnreferencedAssetsWindow()
@@ -564,23 +566,26 @@ namespace DependenciesHunter
 
             EditorGUILayout.EndHorizontal();
             EditorGUILayout.BeginHorizontal();
-            
+
 #if HUNT_ADDRESSABLES
-            _outputSettings.ShowAddressables = EditorGUILayout.Toggle("Show Addressables:", 
+            _outputSettings.ShowAddressables = EditorGUILayout.Toggle("Show Addressables:",
                 _outputSettings.ShowAddressables);
 #endif
-            
+
             if (!_result.FindUnreferencedOnly)
             {
-                _outputSettings.ShowUnreferencedOnly = EditorGUILayout.Toggle("Unreferenced Only:", 
+                _outputSettings.ShowUnreferencedOnly = EditorGUILayout.Toggle("Unreferenced Only:",
                     _outputSettings.ShowUnreferencedOnly);
             }
 
-            _outputSettings.ShowAssetsWithWarningsOnly = EditorGUILayout.Toggle(new GUIContent("Implicitly Unused Only", "E.g. when sprite is only used by its atlas"), 
+            _outputSettings.ShowAssetsWithWarningsOnly = EditorGUILayout.Toggle(new GUIContent("Implicitly Unused Only", "E.g. when sprite is only used by its atlas"),
                 _outputSettings.ShowAssetsWithWarningsOnly);
 
+            _outputSettings.HideResourcesWithZeroRefs = EditorGUILayout.Toggle(new GUIContent("Hide Resources with 0 refs", "Hide assets in /Resources/ folders with zero references"),
+                _outputSettings.HideResourcesWithZeroRefs);
+
             textFieldStyle.alignment = prevTextFieldAlignment;
-            
+
             EditorGUILayout.EndHorizontal();
             EditorGUILayout.BeginHorizontal();
             
@@ -784,7 +789,13 @@ namespace DependenciesHunter
                 || _cachedTypeFilter != _outputSettings.TypeFilter
                 || _cachedShowAddressables != _outputSettings.ShowAddressables
                 || _cachedShowUnreferencedOnly != _outputSettings.ShowUnreferencedOnly
-                || _cachedShowAssetsWithWarningsOnly != _outputSettings.ShowAssetsWithWarningsOnly;
+                || _cachedShowAssetsWithWarningsOnly != _outputSettings.ShowAssetsWithWarningsOnly
+                || _cachedHideResourcesWithZeroRefs != _outputSettings.HideResourcesWithZeroRefs;
+        }
+
+        private static bool IsInResourcesFolder(string assetPath)
+        {
+            return assetPath.Contains("/Resources/") || assetPath.Contains("\\Resources\\");
         }
 
         private void RebuildFilteredAssets()
@@ -806,12 +817,16 @@ namespace DependenciesHunter
             if (!_result.FindUnreferencedOnly && _outputSettings.ShowUnreferencedOnly)
                 assets = assets.Where(x => x.ReferencesCount == 0).ToList();
 
+            if (_outputSettings.HideResourcesWithZeroRefs)
+                assets = assets.Where(x => !(x.ReferencesCount == 0 && IsInResourcesFolder(x.Path))).ToList();
+
             _filteredAssets = assets;
             _cachedPathFilter = _outputSettings.PathFilter;
             _cachedTypeFilter = _outputSettings.TypeFilter;
             _cachedShowAddressables = _outputSettings.ShowAddressables;
             _cachedShowUnreferencedOnly = _outputSettings.ShowUnreferencedOnly;
             _cachedShowAssetsWithWarningsOnly = _outputSettings.ShowAssetsWithWarningsOnly;
+            _cachedHideResourcesWithZeroRefs = _outputSettings.HideResourcesWithZeroRefs;
         }
 
         private void OnAnalysisSettingsGUI()

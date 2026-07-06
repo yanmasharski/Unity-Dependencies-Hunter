@@ -22,6 +22,7 @@ namespace DependenciesHunter
 		private Dictionary<string, string[]> _forwardDeps;
 		private Dictionary<string, List<string>> _reverseDeps;
 		private Dictionary<string, HashSet<string>> _textGuidsCache;
+		private HashSet<string> _fixedGroups = new();
 
 		private static readonly HashSet<string> ScanExtensions = new()
 		{
@@ -74,6 +75,7 @@ namespace DependenciesHunter
 		{
 			_isScanning = true;
 			_results.Clear();
+			_fixedGroups.Clear();
 
 			// Build dependency map using DependenciesHunter
 			EditorUtility.DisplayProgressBar("Duplicate Resolver", "Building dependency map...", 0.3f);
@@ -131,19 +133,22 @@ namespace DependenciesHunter
 		private void DisplayResults()
 		{
 			var totalWasted = _results.Sum(g => g.Size * (g.Files.Count - 1));
+			var remainingGroups = _results.Count(g => !_fixedGroups.Contains(g.Id));
 			EditorGUILayout.LabelField($"Found {_results.Count} duplicate groups", EditorStyles.boldLabel);
-			EditorGUILayout.LabelField($"Wasted space: {FormatBytes(totalWasted)}", EditorStyles.miniLabel);
+			EditorGUILayout.LabelField($"Remaining: {remainingGroups} | Wasted space: {FormatBytes(totalWasted)}", EditorStyles.miniLabel);
 			EditorGUILayout.Space();
 
-			if (GUILayout.Button("🔧 Fix All Duplicates (Keep First, Delete Others)", GUILayout.Height(30)))
+			GUI.enabled = remainingGroups > 0;
+			if (GUILayout.Button("🔧 Fix All Remaining Duplicates", GUILayout.Height(30)))
 			{
-				if (EditorUtility.DisplayDialog("Fix Duplicates",
-					$"This will delete {_results.Sum(g => g.Files.Count - 1)} duplicate files and update all references using dependency map.\n\nMake sure to backup first!",
-					"Fix", "Cancel"))
+				if (EditorUtility.DisplayDialog("Fix All Duplicates",
+					$"This will delete duplicate files and update all references using dependency map.\n\nMake sure to backup first!",
+					"Fix All", "Cancel"))
 				{
 					FixAllDuplicates();
 				}
 			}
+			GUI.enabled = true;
 
 			EditorGUILayout.Space();
 
@@ -151,9 +156,19 @@ namespace DependenciesHunter
 
 			foreach (var group in _results)
 			{
+				var isFixed = _fixedGroups.Contains(group.Id);
 				var wastedForGroup = group.Size * (group.Files.Count - 1);
+
+				var groupColor = isFixed ? new Color(0.6f, 0.8f, 0.6f) : Color.white;
+				var statusLabel = isFixed ? "✅ FIXED" : "⏳ PENDING";
+
+				EditorGUILayout.BeginHorizontal();
+				var prevColor = GUI.color;
+				GUI.color = groupColor;
 				EditorGUILayout.LabelField($"📋 {FormatBytes(group.Size)} × {group.Files.Count} copies " +
-					$"({FormatBytes(wastedForGroup)} wasted)", EditorStyles.boldLabel);
+					$"({FormatBytes(wastedForGroup)} wasted) {statusLabel}", EditorStyles.boldLabel);
+				GUI.color = prevColor;
+				EditorGUILayout.EndHorizontal();
 
 				for (int i = 0; i < group.Files.Count; i++)
 				{
@@ -172,18 +187,102 @@ namespace DependenciesHunter
 					EditorGUILayout.EndHorizontal();
 				}
 
+				EditorGUILayout.BeginHorizontal();
+				GUI.enabled = !isFixed;
+				if (GUILayout.Button("Fix This Group", GUILayout.Height(25)))
+				{
+					if (EditorUtility.DisplayDialog("Fix Duplicate Group",
+						$"This will delete {group.Files.Count - 1} file(s) and update all references.\n\nMake sure to backup first!",
+						"Fix", "Cancel"))
+					{
+						FixDuplicateGroup(group);
+					}
+				}
+				GUI.enabled = true;
+				EditorGUILayout.EndHorizontal();
+
 				EditorGUILayout.Space();
 			}
 
 			EditorGUILayout.EndScrollView();
 		}
 
-		private void FixAllDuplicates()
+		private void FixDuplicateGroup(DuplicateGroup group)
 		{
 			int deletedCount = 0;
 			int replacedRefsCount = 0;
+			int totalDuplicatesToDelete = group.Files.Count - 1;
+			int processedCount = 0;
 
-			foreach (var group in _results)
+			var keepFile = group.Files[0];
+			var keepGuid = ExtractGuidFromMeta(keepFile + ".meta");
+
+			if (string.IsNullOrEmpty(keepGuid))
+			{
+				Debug.LogWarning($"Could not extract GUID from {keepFile}.meta, skipping group");
+				return;
+			}
+
+			for (int i = 1; i < group.Files.Count; i++)
+			{
+				var deleteFile = group.Files[i];
+				var deleteGuid = ExtractGuidFromMeta(deleteFile + ".meta");
+
+				EditorUtility.DisplayProgressBar("Fixing Duplicate Group",
+					$"Processing: {Path.GetFileName(deleteFile)}\nRefs: {replacedRefsCount}",
+					(float)processedCount / totalDuplicatesToDelete);
+
+				if (string.IsNullOrEmpty(deleteGuid))
+				{
+					Debug.LogWarning($"Could not extract GUID from {deleteFile}.meta, skipping");
+					processedCount++;
+					continue;
+				}
+
+				// Replace all references using dependency map
+				replacedRefsCount += ReplaceGuidUsingDependencyMap(deleteGuid, keepGuid, deleteFile);
+
+				// Delete the duplicate
+				if (File.Exists(deleteFile))
+				{
+					File.Delete(deleteFile);
+					Debug.Log($"✅ Deleted duplicate: {deleteFile}");
+				}
+
+				if (File.Exists(deleteFile + ".meta"))
+				{
+					File.Delete(deleteFile + ".meta");
+				}
+
+				deletedCount++;
+				processedCount++;
+			}
+
+			EditorUtility.ClearProgressBar();
+			AssetDatabase.Refresh();
+
+			_fixedGroups.Add(group.Id);
+
+			Debug.Log($"\n✨ Fixed duplicate group!\n" +
+				$"Deleted: {deletedCount} files\n" +
+				$"Updated references: {replacedRefsCount}");
+		}
+
+		private void FixAllDuplicates()
+		{
+			var remainingGroups = _results.Where(g => !_fixedGroups.Contains(g.Id)).ToList();
+			if (remainingGroups.Count == 0)
+			{
+				EditorUtility.DisplayDialog("No Duplicates", "All duplicate groups have been fixed!", "OK");
+				return;
+			}
+
+			int deletedCount = 0;
+			int replacedRefsCount = 0;
+			int totalDuplicatesToDelete = remainingGroups.Sum(g => g.Files.Count - 1);
+			int processedCount = 0;
+
+			foreach (var group in remainingGroups)
 			{
 				var keepFile = group.Files[0];
 				var keepGuid = ExtractGuidFromMeta(keepFile + ".meta");
@@ -199,14 +298,19 @@ namespace DependenciesHunter
 					var deleteFile = group.Files[i];
 					var deleteGuid = ExtractGuidFromMeta(deleteFile + ".meta");
 
+					EditorUtility.DisplayProgressBar("Fixing All Duplicates",
+						$"Processing: {Path.GetFileName(deleteFile)}\nRefs: {replacedRefsCount}",
+						(float)processedCount / totalDuplicatesToDelete);
+
 					if (string.IsNullOrEmpty(deleteGuid))
 					{
 						Debug.LogWarning($"Could not extract GUID from {deleteFile}.meta, skipping");
+						processedCount++;
 						continue;
 					}
 
 					// Replace all references using dependency map
-					replacedRefsCount += ReplaceGuidUsingDependencyMap(deleteGuid, keepGuid);
+					replacedRefsCount += ReplaceGuidUsingDependencyMap(deleteGuid, keepGuid, deleteFile);
 
 					// Delete the duplicate
 					if (File.Exists(deleteFile))
@@ -221,30 +325,57 @@ namespace DependenciesHunter
 					}
 
 					deletedCount++;
+					processedCount++;
 				}
+
+				_fixedGroups.Add(group.Id);
 			}
 
+			EditorUtility.ClearProgressBar();
 			AssetDatabase.Refresh();
-			Debug.Log($"\n✨ Fixed all duplicates!\n" +
+			Debug.Log($"\n✨ Fixed all remaining duplicates!\n" +
 				$"Deleted: {deletedCount} files\n" +
 				$"Updated references: {replacedRefsCount}");
 		}
 
-		private int ReplaceGuidUsingDependencyMap(string oldGuid, string newGuid)
+		private int ReplaceGuidUsingDependencyMap(string oldGuid, string newGuid, string deleteFilePath = null)
 		{
-			if (_reverseDeps == null)
+			if (_reverseDeps == null || _forwardDeps == null)
 			{
 				Debug.LogWarning("Dependency map not loaded, falling back to file search");
 				return ReplaceGuidInFiles(oldGuid, newGuid);
 			}
 
 			int count = 0;
+			var filesToUpdate = new HashSet<string>();
 
-			// Find all files that reference the old GUID
-			foreach (var kvp in _reverseDeps)
+			// Find files that reference the deleted asset using reverse dependency map
+			if (!string.IsNullOrEmpty(deleteFilePath) && _reverseDeps.TryGetValue(deleteFilePath, out var referencingFiles))
 			{
-				var filePath = kvp.Key;
-				if (kvp.Value.Count == 0)
+				// Direct approach: use reverse deps to find files that reference the deleted asset
+				foreach (var referencingFile in referencingFiles)
+				{
+					filesToUpdate.Add(referencingFile);
+				}
+			}
+			else
+			{
+				// Fallback: scan files that might have direct GUID references
+				// Check only files that have forward dependencies (likely to contain GUID references)
+				foreach (var kvp in _forwardDeps)
+				{
+					var filePath = kvp.Key;
+					if (kvp.Value.Length > 0)
+					{
+						filesToUpdate.Add(filePath);
+					}
+				}
+			}
+
+			// Update found files with new GUID
+			foreach (var filePath in filesToUpdate)
+			{
+				if (!File.Exists(filePath))
 					continue;
 
 				try
@@ -355,6 +486,7 @@ namespace DependenciesHunter
 			public string Hash;
 			public List<string> Files;
 			public long Size;
+			public string Id => Hash; // Use hash as unique identifier
 		}
 	}
 }
