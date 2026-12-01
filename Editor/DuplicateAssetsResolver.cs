@@ -18,7 +18,9 @@ namespace DependenciesHunter
 		private Vector2 _scrollPosition;
 		private List<DuplicateGroup> _results = new();
 		private bool _isScanning;
-		private string _scanFolder = "Assets";
+		private List<string> _scanFolders = new() { "Assets" };
+		private List<string> _excludePatterns = new();
+		private List<string> _priorityFolders = new();
 		private Dictionary<string, string[]> _forwardDeps;
 		private Dictionary<string, List<string>> _reverseDeps;
 		private Dictionary<string, HashSet<string>> _textGuidsCache;
@@ -31,7 +33,7 @@ namespace DependenciesHunter
 			".mp3", ".wav", ".ogg"
 		};
 
-		[MenuItem("Window/Dependencies Hunter/Duplicate Assets Resolver")]
+		[MenuItem("Tools/Dependencies Hunter/Duplicate Assets Resolver")]
 		public static void ShowWindow()
 		{
 			GetWindow<DuplicateAssetsResolverWindow>("Duplicate Resolver");
@@ -43,7 +45,69 @@ namespace DependenciesHunter
 			EditorGUILayout.HelpBox("Uses DependenciesHunter to find duplicates and safely redirect references.", MessageType.Info);
 			EditorGUILayout.Space();
 
-			_scanFolder = EditorGUILayout.TextField("Scan Folder:", _scanFolder);
+			EditorGUILayout.LabelField("Scan Folders:", EditorStyles.boldLabel);
+			for (int i = 0; i < _scanFolders.Count; i++)
+			{
+				EditorGUILayout.BeginHorizontal();
+				_scanFolders[i] = EditorGUILayout.TextField(_scanFolders[i]);
+				GUI.enabled = _scanFolders.Count > 1;
+				if (GUILayout.Button("-", GUILayout.Width(25)))
+				{
+					_scanFolders.RemoveAt(i);
+					i--;
+				}
+				GUI.enabled = true;
+				EditorGUILayout.EndHorizontal();
+			}
+			if (GUILayout.Button("+ Add Folder", GUILayout.Width(100)))
+			{
+				_scanFolders.Add("Assets");
+			}
+
+			EditorGUILayout.Space();
+
+			EditorGUILayout.LabelField("Exclude Patterns (path or filename contains):", EditorStyles.boldLabel);
+			for (int i = 0; i < _excludePatterns.Count; i++)
+			{
+				EditorGUILayout.BeginHorizontal();
+				_excludePatterns[i] = EditorGUILayout.TextField(_excludePatterns[i]);
+				if (GUILayout.Button("-", GUILayout.Width(25)))
+				{
+					_excludePatterns.RemoveAt(i);
+					i--;
+				}
+				EditorGUILayout.EndHorizontal();
+			}
+			if (GUILayout.Button("+ Add Exclude", GUILayout.Width(100)))
+			{
+				_excludePatterns.Add("");
+			}
+
+			EditorGUILayout.Space();
+
+			EditorGUILayout.LabelField("Priority Folders (highest priority first, for Auto-Resolve):", EditorStyles.boldLabel);
+			for (int i = 0; i < _priorityFolders.Count; i++)
+			{
+				EditorGUILayout.BeginHorizontal();
+				EditorGUILayout.LabelField($"{i + 1}.", GUILayout.Width(20));
+				_priorityFolders[i] = EditorGUILayout.TextField(_priorityFolders[i]);
+				GUI.enabled = i > 0;
+				if (GUILayout.Button("↑", GUILayout.Width(25)))
+				{
+					(_priorityFolders[i - 1], _priorityFolders[i]) = (_priorityFolders[i], _priorityFolders[i - 1]);
+				}
+				GUI.enabled = true;
+				if (GUILayout.Button("-", GUILayout.Width(25)))
+				{
+					_priorityFolders.RemoveAt(i);
+					i--;
+				}
+				EditorGUILayout.EndHorizontal();
+			}
+			if (GUILayout.Button("+ Add Priority Folder", GUILayout.Width(140)))
+			{
+				_priorityFolders.Add("Assets");
+			}
 
 			EditorGUILayout.Space();
 
@@ -88,9 +152,18 @@ namespace DependenciesHunter
 
 			EditorUtility.DisplayProgressBar("Duplicate Resolver", "Computing file hashes...", 0.6f);
 
+			var activeExcludePatterns = _excludePatterns
+				.Where(p => !string.IsNullOrWhiteSpace(p))
+				.Select(p => p.Trim())
+				.ToList();
+
 			var fileHashes = new Dictionary<string, List<string>>();
-			var files = Directory.GetFiles(_scanFolder, "*.*", SearchOption.AllDirectories)
+			var files = _scanFolders
+				.Where(Directory.Exists)
+				.SelectMany(folder => Directory.GetFiles(folder, "*.*", SearchOption.AllDirectories))
 				.Where(f => ScanExtensions.Contains(Path.GetExtension(f).ToLower()) && !f.EndsWith(".meta"))
+				.Where(f => !IsExcluded(f, activeExcludePatterns))
+				.Distinct()
 				.ToList();
 
 			for (int i = 0; i < files.Count; i++)
@@ -150,6 +223,26 @@ namespace DependenciesHunter
 			}
 			GUI.enabled = true;
 
+			var priorityFolders = _priorityFolders
+				.Where(p => !string.IsNullOrWhiteSpace(p))
+				.Select(p => p.Trim())
+				.ToList();
+
+			GUI.enabled = remainingGroups > 0 && priorityFolders.Count > 0;
+			if (GUILayout.Button("🤖 Auto-Resolve Using Priority Folders", GUILayout.Height(30)))
+			{
+				if (EditorUtility.DisplayDialog("Auto-Resolve Duplicates",
+					"This will automatically resolve groups where exactly one file is inside a priority folder, " +
+					"deleting the rest and redirecting references to it.\n\n" +
+					"Groups with no match, or with multiple copies inside the same priority folder, are left for manual review.\n\n" +
+					"Make sure to backup first!",
+					"Auto-Resolve", "Cancel"))
+				{
+					AutoResolveDuplicates(priorityFolders);
+				}
+			}
+			GUI.enabled = true;
+
 			EditorGUILayout.Space();
 
 			_scrollPosition = EditorGUILayout.BeginScrollView(_scrollPosition);
@@ -173,10 +266,17 @@ namespace DependenciesHunter
 				for (int i = 0; i < group.Files.Count; i++)
 				{
 					var file = group.Files[i];
-					var isKeep = i == 0;
+					var isKeep = i == group.KeepIndex;
 					var label = isKeep ? "✅ KEEP" : "❌ DELETE";
 
 					EditorGUILayout.BeginHorizontal();
+					GUI.enabled = !isFixed;
+					var newIsKeep = EditorGUILayout.ToggleLeft("Keep", isKeep, GUILayout.Width(60));
+					if (newIsKeep && !isKeep)
+					{
+						group.KeepIndex = i;
+					}
+					GUI.enabled = true;
 					EditorGUILayout.LabelField($"  {label} {file}", EditorStyles.miniLabel);
 					if (GUILayout.Button("Ping", GUILayout.Width(50)))
 					{
@@ -209,28 +309,177 @@ namespace DependenciesHunter
 
 		private void FixDuplicateGroup(DuplicateGroup group)
 		{
+			var (deletedCount, replacedRefsCount) = ResolveGroupCore(group, "Fixing Duplicate Group", 0, 1);
+
+			EditorUtility.ClearProgressBar();
+			AssetDatabase.Refresh();
+
+			_fixedGroups.Add(group.Id);
+
+			Debug.Log($"\n✨ Fixed duplicate group!\n" +
+				$"Deleted: {deletedCount} files\n" +
+				$"Updated references: {replacedRefsCount}");
+		}
+
+		private void AutoResolveDuplicates(List<string> priorityFolders)
+		{
+			var remainingGroups = _results.Where(g => !_fixedGroups.Contains(g.Id)).ToList();
+			if (remainingGroups.Count == 0)
+			{
+				EditorUtility.DisplayDialog("No Duplicates", "All duplicate groups have been fixed!", "OK");
+				return;
+			}
+
+			var groupsToResolve = new List<DuplicateGroup>();
+			int skippedCount = 0;
+
+			foreach (var group in remainingGroups)
+			{
+				if (TryDetermineAutoKeepIndex(group, priorityFolders, out var keepIndex))
+				{
+					group.KeepIndex = keepIndex;
+					groupsToResolve.Add(group);
+				}
+				else
+				{
+					skippedCount++;
+				}
+			}
+
+			int deletedCount = 0;
+			int replacedRefsCount = 0;
+
+			for (int i = 0; i < groupsToResolve.Count; i++)
+			{
+				var group = groupsToResolve[i];
+				var (deleted, replaced) = ResolveGroupCore(group, "Auto-Resolving Duplicates", i, groupsToResolve.Count);
+				deletedCount += deleted;
+				replacedRefsCount += replaced;
+				_fixedGroups.Add(group.Id);
+			}
+
+			EditorUtility.ClearProgressBar();
+			if (groupsToResolve.Count > 0)
+			{
+				AssetDatabase.Refresh();
+			}
+
+			Debug.Log($"\n🤖 Auto-Resolve finished!\n" +
+				$"Resolved: {groupsToResolve.Count} groups\n" +
+				$"Skipped (no priority match or ambiguous): {skippedCount} groups\n" +
+				$"Deleted: {deletedCount} files\n" +
+				$"Updated references: {replacedRefsCount}");
+
+			EditorUtility.DisplayDialog("Auto-Resolve Complete",
+				$"Resolved: {groupsToResolve.Count} groups\nSkipped: {skippedCount} groups (left for manual review)",
+				"OK");
+		}
+
+		/// <summary>
+		/// Picks the single file inside the highest-priority folder that has a match.
+		/// Skips (returns false) when a priority folder contains more than one copy (ambiguous)
+		/// or when no file falls under any configured priority folder.
+		/// </summary>
+		private bool TryDetermineAutoKeepIndex(DuplicateGroup group, List<string> priorityFolders, out int keepIndex)
+		{
+			keepIndex = -1;
+
+			foreach (var folder in priorityFolders)
+			{
+				var normalizedFolder = folder.Replace('\\', '/').TrimEnd('/') + "/";
+				var matches = new List<int>();
+
+				for (int i = 0; i < group.Files.Count; i++)
+				{
+					var normalizedFile = group.Files[i].Replace('\\', '/');
+					if (normalizedFile.StartsWith(normalizedFolder, StringComparison.OrdinalIgnoreCase))
+					{
+						matches.Add(i);
+					}
+				}
+
+				if (matches.Count == 1)
+				{
+					keepIndex = matches[0];
+					return true;
+				}
+
+				if (matches.Count > 1)
+				{
+					// Duplicate exists within the priority folder itself - ambiguous, needs manual review.
+					return false;
+				}
+			}
+
+			return false;
+		}
+
+		private void FixAllDuplicates()
+		{
+			var remainingGroups = _results.Where(g => !_fixedGroups.Contains(g.Id)).ToList();
+			if (remainingGroups.Count == 0)
+			{
+				EditorUtility.DisplayDialog("No Duplicates", "All duplicate groups have been fixed!", "OK");
+				return;
+			}
+
+			int deletedCount = 0;
+			int replacedRefsCount = 0;
+
+			for (int i = 0; i < remainingGroups.Count; i++)
+			{
+				var group = remainingGroups[i];
+				var (deleted, replaced) = ResolveGroupCore(group, "Fixing All Duplicates", i, remainingGroups.Count);
+				deletedCount += deleted;
+				replacedRefsCount += replaced;
+				_fixedGroups.Add(group.Id);
+			}
+
+			EditorUtility.ClearProgressBar();
+			AssetDatabase.Refresh();
+			Debug.Log($"\n✨ Fixed all remaining duplicates!\n" +
+				$"Deleted: {deletedCount} files\n" +
+				$"Updated references: {replacedRefsCount}");
+		}
+
+		/// <summary>
+		/// Deletes every file in the group except group.KeepIndex and redirects references to the kept file,
+		/// showing a Unity progress bar for the current group (groupIndex/groupCount) and the file within it.
+		/// </summary>
+		private (int deletedCount, int replacedRefsCount) ResolveGroupCore(DuplicateGroup group, string progressTitle, int groupIndex, int groupCount)
+		{
 			int deletedCount = 0;
 			int replacedRefsCount = 0;
 			int totalDuplicatesToDelete = group.Files.Count - 1;
 			int processedCount = 0;
 
-			var keepFile = group.Files[0];
+			var keepFile = group.Files[group.KeepIndex];
 			var keepGuid = ExtractGuidFromMeta(keepFile + ".meta");
 
 			if (string.IsNullOrEmpty(keepGuid))
 			{
 				Debug.LogWarning($"Could not extract GUID from {keepFile}.meta, skipping group");
-				return;
+				return (0, 0);
 			}
 
-			for (int i = 1; i < group.Files.Count; i++)
+			for (int i = 0; i < group.Files.Count; i++)
 			{
+				if (i == group.KeepIndex)
+					continue;
+
 				var deleteFile = group.Files[i];
 				var deleteGuid = ExtractGuidFromMeta(deleteFile + ".meta");
 
-				EditorUtility.DisplayProgressBar("Fixing Duplicate Group",
-					$"Processing: {Path.GetFileName(deleteFile)}\nRefs: {replacedRefsCount}",
-					(float)processedCount / totalDuplicatesToDelete);
+				var overallProgress = (groupIndex + (float)processedCount / totalDuplicatesToDelete) / groupCount;
+				var cancelled = EditorUtility.DisplayCancelableProgressBar(progressTitle,
+					$"Group {groupIndex + 1}/{groupCount} — {Path.GetFileName(deleteFile)}\nDeleted so far: {deletedCount} | Refs updated: {replacedRefsCount}",
+					overallProgress);
+
+				if (cancelled)
+				{
+					Debug.LogWarning("Resolve cancelled by user.");
+					break;
+				}
 
 				if (string.IsNullOrEmpty(deleteGuid))
 				{
@@ -258,84 +507,7 @@ namespace DependenciesHunter
 				processedCount++;
 			}
 
-			EditorUtility.ClearProgressBar();
-			AssetDatabase.Refresh();
-
-			_fixedGroups.Add(group.Id);
-
-			Debug.Log($"\n✨ Fixed duplicate group!\n" +
-				$"Deleted: {deletedCount} files\n" +
-				$"Updated references: {replacedRefsCount}");
-		}
-
-		private void FixAllDuplicates()
-		{
-			var remainingGroups = _results.Where(g => !_fixedGroups.Contains(g.Id)).ToList();
-			if (remainingGroups.Count == 0)
-			{
-				EditorUtility.DisplayDialog("No Duplicates", "All duplicate groups have been fixed!", "OK");
-				return;
-			}
-
-			int deletedCount = 0;
-			int replacedRefsCount = 0;
-			int totalDuplicatesToDelete = remainingGroups.Sum(g => g.Files.Count - 1);
-			int processedCount = 0;
-
-			foreach (var group in remainingGroups)
-			{
-				var keepFile = group.Files[0];
-				var keepGuid = ExtractGuidFromMeta(keepFile + ".meta");
-
-				if (string.IsNullOrEmpty(keepGuid))
-				{
-					Debug.LogWarning($"Could not extract GUID from {keepFile}.meta, skipping group");
-					continue;
-				}
-
-				for (int i = 1; i < group.Files.Count; i++)
-				{
-					var deleteFile = group.Files[i];
-					var deleteGuid = ExtractGuidFromMeta(deleteFile + ".meta");
-
-					EditorUtility.DisplayProgressBar("Fixing All Duplicates",
-						$"Processing: {Path.GetFileName(deleteFile)}\nRefs: {replacedRefsCount}",
-						(float)processedCount / totalDuplicatesToDelete);
-
-					if (string.IsNullOrEmpty(deleteGuid))
-					{
-						Debug.LogWarning($"Could not extract GUID from {deleteFile}.meta, skipping");
-						processedCount++;
-						continue;
-					}
-
-					// Replace all references using dependency map
-					replacedRefsCount += ReplaceGuidUsingDependencyMap(deleteGuid, keepGuid, deleteFile);
-
-					// Delete the duplicate
-					if (File.Exists(deleteFile))
-					{
-						File.Delete(deleteFile);
-						Debug.Log($"✅ Deleted duplicate: {deleteFile}");
-					}
-
-					if (File.Exists(deleteFile + ".meta"))
-					{
-						File.Delete(deleteFile + ".meta");
-					}
-
-					deletedCount++;
-					processedCount++;
-				}
-
-				_fixedGroups.Add(group.Id);
-			}
-
-			EditorUtility.ClearProgressBar();
-			AssetDatabase.Refresh();
-			Debug.Log($"\n✨ Fixed all remaining duplicates!\n" +
-				$"Deleted: {deletedCount} files\n" +
-				$"Updated references: {replacedRefsCount}");
+			return (deletedCount, replacedRefsCount);
 		}
 
 		private int ReplaceGuidUsingDependencyMap(string oldGuid, string newGuid, string deleteFilePath = null)
@@ -456,6 +628,19 @@ namespace DependenciesHunter
 			return null;
 		}
 
+		private bool IsExcluded(string filePath, List<string> excludePatterns)
+		{
+			if (excludePatterns.Count == 0)
+				return false;
+
+			var normalizedPath = filePath.Replace('\\', '/');
+			var fileName = Path.GetFileName(filePath);
+
+			return excludePatterns.Any(pattern =>
+				normalizedPath.IndexOf(pattern, StringComparison.OrdinalIgnoreCase) >= 0 ||
+				fileName.IndexOf(pattern, StringComparison.OrdinalIgnoreCase) >= 0);
+		}
+
 		private string ComputeFileHash(string filePath)
 		{
 			using (var md5 = MD5.Create())
@@ -486,6 +671,7 @@ namespace DependenciesHunter
 			public string Hash;
 			public List<string> Files;
 			public long Size;
+			public int KeepIndex;
 			public string Id => Hash; // Use hash as unique identifier
 		}
 	}

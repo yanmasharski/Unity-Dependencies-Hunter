@@ -233,7 +233,7 @@ namespace DependenciesHunter
         private bool _cachedShowAssetsWithWarningsOnly;
         private bool _cachedHideResourcesWithZeroRefs;
 
-        [MenuItem("Tools/Dependencies Hunter")]
+        [MenuItem("Tools/Dependencies Hunter/Find Unreferenced Assets")]
         public static void LaunchUnreferencedAssetsWindow()
         {
             GetWindow<AllProjectAssetsReferencesWindow>("Assets References");
